@@ -280,7 +280,7 @@ textarea.out{width:100%;height:160px;font-family:var(--f-mono);font-size:11px;bo
     <div class="chart" id="chart"></div>
     <div class="days" id="days"></div>
   </section>
-  <div class="ver">Version 24.11.2026 · Pause eingeplant</div>
+  <div class="ver">Version 02.12.2026 · Pause automatisch</div>
 </div>
 
 <div id="sheetRoot"></div>
@@ -316,8 +316,13 @@ const uid = () => Math.random().toString(36).slice(2,9)+Date.now().toString(36).
 const esc = s => String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const pauseMs = (pauses, now) => (pauses||[]).reduce((a,p)=>a+((p.e??now)-p.s),0);
 const H=3600000, MIN=60000;
-/* Pausen zählen nur, wenn sie per Pause-Knopf gestempelt oder beim Nachtragen eingegeben wurden. */
-const ePause = e => e.pause||0;
+/* Automatische Pause: bei mehr als 6 h Anwesenheit werden mindestens 30 min abgezogen.
+   Zwischen 6:00 und 6:30 Anwesenheit wächst der Abzug mit, damit die Arbeitszeit nicht zurückspringt.
+   Eine längere gestempelte Pause zählt stattdessen. Pro Job abschaltbar. */
+const AUTO_P=30*MIN;
+const autoOn = j => j.autoP30 ?? (j.target>0);
+const effPause = (j,gross,raw) => autoOn(j) ? Math.max(raw, Math.min(AUTO_P, Math.max(0, gross-6*H))) : raw;
+const ePause = e => effPause(jobById(e.job), e.end-e.start, e.pause||0);
 const net = e => e.end - e.start - ePause(e);
 const dailyTarget = j => (j.target||0)/5*H;
 const isWorkday = d => d.getDay()>=1 && d.getDay()<=5;
@@ -451,26 +456,35 @@ function tick(){
   const stats=$("stats");
   if(T){
     const rest=T-dayNet;
-    const cells=[["Soll heute",fmtHM(T),""], rest>0?["Noch",fmtHM(rest),""]:["Überzeit","+"+fmtHM(-rest),"overc"],
-      r && !paused && rest>0 ? ((pp)=>["Gehen ca.",hm(Math.round((now+rest+pp)/MIN)*MIN),"", pp>0?`inkl. ${Math.round(pp/MIN)} min Pause`:"Pause erledigt"])(plannedPause(j,T)) : ["Pause",fmtHM(r?pauseMs(r.pauses,now):entriesIn(today,addDays(today,1)).reduce((a,e)=>a+ePause(e),0)),""]];
+    const rnd=t=>hm(Math.round(t/MIN)*MIN);
+    const doneToday=entriesIn(today,addDays(today,1)).filter(e=>e.job===j.id);
+    let gehen;
+    if(r && rest>0){ const pp=plannedPause(j,T);
+      gehen=["Gehen um",rnd(now+rest+pp),"", paused?"wenn du jetzt weitermachst":pp>0?`inkl. ${Math.round(pp/MIN)} min Pause`:"Pause abgezogen"]; }
+    else if(r){ gehen=["Gehen ab",rnd(now+rest),"overc","Soll erreicht"]; }
+    else if(doneToday.length){ gehen=["Gegangen",hm(doneToday[doneToday.length-1].end),"",""]; }
+    else { gehen=["Gehen um",rnd(now+T+(T>6*H?AUTO_P:0)),"","wenn du jetzt kommst"]; }
+    const cells=[["Soll heute",fmtHM(T),""], rest>0?["Noch",fmtHM(rest),""]:["Überzeit","+"+fmtHM(-rest),"overc"], gehen];
     stats.innerHTML=cells.map(([k,v,c,x])=>`<div class="stat"><div class="k">${k}</div><div class="v ${c}">${v}</div>${x?`<div class="x">${x}</div>`:""}</div>`).join(""); stats.hidden=false;
   } else stats.hidden=true;
   // kleine Zusatzzeile
   let line="";
-  if(r){ const p=pauseMs(r.pauses,now); if(p>=MIN && !T) line=`Pause heute ${fmtHM(p)}`; }
-  else { const t=todayNet(null); if(t>0 && t!==dayNet) line=`Heute alle Jobs: <b>${fmtHM(t)} h</b>`; }
+  if(r||dayNet>0){ const p=pauseToday(j), st=(r?pauseMs(r.pauses,now):0)+entriesIn(today,addDays(today,1)).filter(e=>e.job===j.id).reduce((a,e)=>a+(e.pause||0),0);
+    if(p>=MIN) line=`Pause heute <b>${fmtHM(p)}</b>${p>st+30000?` · davon ${fmtHM(p-st)} automatisch`:""}`; }
+  if(!r){ const t=todayNet(null); if(t>0 && t!==dayNet) line+=(line?" · ":"")+`Heute alle Jobs: <b>${fmtHM(t)} h</b>`; }
   $("status").innerHTML=line; $("status").hidden=!line;
   checkReminders();
 }
 
-/* Noch nicht gemachte Pause für die Gehen-Zeit einplanen: bei mehr als 6 h Soll 30 min.
-   Gezählt wird weiterhin nur die gestempelte Pause. */
+/* Für die Gehen-Zeit: wie viel der 30-min-Pause heute noch fehlt (gestempelt oder automatisch abgezogen). */
+function pauseToday(j){
+  const t=sod(new Date());
+  return entriesIn(t,addDays(t,1)).filter(e=>e.job===j.id).reduce((a,e)=>a+ePause(e),0)
+    + (S.running && S.running.job===j.id ? ePause(liveEntry()) : 0);
+}
 function plannedPause(j,T){
   if(T<=6*H) return 0;
-  const t=sod(new Date());
-  const taken=entriesIn(t,addDays(t,1)).filter(e=>e.job===j.id).reduce((a,e)=>a+ePause(e),0)
-    + (S.running && S.running.job===j.id ? pauseMs(S.running.pauses,Date.now()) : 0);
-  return Math.max(0, 30*MIN-taken);
+  return Math.max(0, AUTO_P-pauseToday(j));
 }
 
 /* ---------- Erinnerungen ---------- */
@@ -605,7 +619,7 @@ function renderReport(){
     const at=S.abs[k];
     const absRow = at ? `<button class="entry absrow" data-abs="${k}"><span class="t"><span class="abspill" style="background:transparent;padding:0"><i style="background:${ABS[at].c}"></i></span></span><span class="j">${ABS[at].l}</span><span class="d">${ABS[at].zero?"Soll 0:00":"−"+fmtHM(tj[0]?dailyTarget(tj[0]):0)}</span><span class="meta">${ABS[at].zero?"Zählt nicht als Fehlzeit":"Geht vom Stundenkonto ab"} · zum Ändern antippen</span></button>` : "";
     return `<div class="day"><h3><span>${WD[d.getDay()]}, ${d.getDate()}. ${MON[d.getMonth()].slice(0,3)}.</span><span class="num">${g.length?fmtHM(sum)+" h":ABS[at].l}</span></h3>${absRow}${
-      g.map(e=>{ const j=jobById(e.job); const ep=ePause(e); const meta=[ep>=60000?`Pause ${fmtHM(ep)}`:"", e.live?"läuft gerade":"", e.note?esc(e.note):""].filter(Boolean).join(" · ");
+      g.map(e=>{ const j=jobById(e.job); const ep=ePause(e); const meta=[ep>=60000?`Pause ${fmtHM(ep)}${ep>(e.pause||0)+30000?" (auto)":""}`:"", e.live?"läuft gerade":"", e.note?esc(e.note):""].filter(Boolean).join(" · ");
         return `<button class="entry ${e.live?"live":""}" data-entry="${esc(e.id)}"><span class="t">${hm(e.start)}–${e.live?"jetzt":hm(e.end)}</span><span class="j"><span class="dot" style="display:inline-block;margin-right:6px;background:${jc(j)}"></span>${esc(j.name)}</span><span class="d">${fmtHM(net(e))}</span>${meta?`<span class="meta">${meta}</span>`:""}</button>`; }).join("")
     }</div>`;
   }).join("");
@@ -675,7 +689,7 @@ function entrySheet(id){
       <button class="sbtn" id="fCancel">Abbrechen</button>
       <button class="sbtn primary" id="fSave">Speichern</button>
     </div>`, sh=>{
-      const calc=()=>{ const r=readForm(); $("fCalc").textContent = r.err ? "" : `Arbeitszeit: ${fmtHM(net(r))} h (${fmtDec(net(r))} h)${r.end-r.start>0 && new Date(r.end).getDate()!==new Date(r.start).getDate()?" · endet am Folgetag":""}`; };
+      const calc=()=>{ const r=readForm(); const ap = r.err ? 0 : ePause(r)-r.pause; $("fCalc").textContent = r.err ? "" : `Arbeitszeit: ${fmtHM(net(r))} h (${fmtDec(net(r))} h)${ap>0?` · inkl. ${fmtHM(ap)} automatische Pause`:""}${r.end-r.start>0 && new Date(r.end).getDate()!==new Date(r.start).getDate()?" · endet am Folgetag":""}`; };
       sh.addEventListener("input",calc); calc();
       $("fCancel").onclick=closeSheet;
       $("fSave").onclick=()=>{
@@ -735,6 +749,7 @@ function jobsSheet(){
         <label class="mini">€ pro Stunde<input id="jr${i}" data-k="rate" type="number" min="0" step="0.5" inputmode="decimal" value="${j.rate||""}" placeholder="optional"></label>
         <label class="mini">Soll h/Woche<input id="jt${i}" data-k="target" type="number" min="0" max="80" step="0.5" inputmode="decimal" value="${j.target||""}" placeholder="kein Soll"></label>
       </div>
+      <label class="check"><input id="ja${i}" type="checkbox" data-k="autoP30" ${autoOn(j)?"checked":""}> 30 min Pause automatisch abziehen (ab 6 h)</label>
     </div>`).join("");
   openSheet(`<h2>Jobs</h2>
     <div class="hint">Farbkreis antippen zum Wechseln. Das Soll wird auf Mo–Fr verteilt (41 h = 8:12 pro Tag).</div>
@@ -743,7 +758,7 @@ function jobsSheet(){
     <div class="err" id="jErr"></div>
     <div class="sheet-actions"><button class="sbtn" id="jCancel">Abbrechen</button><button class="sbtn primary" id="jSave">Speichern</button></div>`, sh=>{
       const jl=$("jl"); const redraw=()=>{ jl.innerHTML=rows(); };
-      jl.addEventListener("input",ev=>{ const i=+ev.target.closest(".jobedit").dataset.i; const k=ev.target.dataset.k; if(k==="name") draft[i].name=ev.target.value; if(k==="rate") draft[i].rate=parseFloat(String(ev.target.value).replace(",","."))||0; if(k==="target") draft[i].target=Math.min(80,parseFloat(String(ev.target.value).replace(",","."))||0); });
+      jl.addEventListener("input",ev=>{ const i=+ev.target.closest(".jobedit").dataset.i; const k=ev.target.dataset.k; if(k==="name") draft[i].name=ev.target.value; if(k==="rate") draft[i].rate=parseFloat(String(ev.target.value).replace(",","."))||0; if(k==="target") draft[i].target=Math.min(80,parseFloat(String(ev.target.value).replace(",","."))||0); if(k==="autoP30") draft[i].autoP30=ev.target.checked; });
       jl.addEventListener("click",ev=>{ const b=ev.target.closest("button"); if(!b) return; const i=+b.closest(".jobedit").dataset.i;
         if(b.dataset.act==="color"){ draft[i].color=((draft[i].color||0)+1)%COLORS; b.style.background=jc(draft[i]); }
         if(b.dataset.act==="del"){ draft.splice(i,1); redraw(); } });
